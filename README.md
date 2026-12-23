@@ -1,6 +1,6 @@
 # PukeySpeed —《酒鬼女神的酒诡》加速器 / Speed-up Tool
 
-给《酒鬼女神的酒诡》（Steam，英文名 *Drunken Goddess Reflux*，App 4150720）的独立加速工具。
+给《酒鬼女神的酒诡》（Steam，英文名 *Drunken Goddess Reflux*）的独立加速工具。
 
 [中文](#中文) | [English](#english)
 
@@ -77,7 +77,7 @@ build.cmd
 
 ### What is this?
 
-PukeySpeed is a standalone speed-up tool for 《酒鬼女神的酒诡》 (*Drunken Goddess Reflux*, Steam App 4150720). While the game is running, it plays engine-driven real-time sequences — cutscene animations, camera moves, dialogue text, some UI animations — at **1.5× / 2× / 3× / 4×** speed, and instantly restores normal speed when stopped.
+PukeySpeed is a standalone speed-up tool for 《酒鬼女神的酒诡》 (*Drunken Goddess Reflux*). While the game is running, it plays engine-driven real-time sequences — cutscene animations, camera moves, dialogue text, some UI animations — at **1.5× / 2× / 3× / 4×** speed, and instantly restores normal speed when stopped.
 
 - No installation needed: a single ~44 KB exe
 - Does not modify game files, write to the registry, or create config files
