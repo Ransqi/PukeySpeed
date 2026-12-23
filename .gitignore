@@ -1,0 +1,17 @@
+# 构建产物 / Build artifacts
+PukeySpeed/dist/
+PukeySpeed/tests/bin/
+PukeySpeed/probe/
+
+# 日志 / Logs
+*.log
+
+# 调试输出 / Debug dumps
+PukeySpeed/tools/proc-dump.txt
+
+# Python
+__pycache__/
+*.pyc
+
+# 发布用二进制不放仓库，通过 GitHub Releases 分发 / Release binaries are distributed via GitHub Releases, not the repo
+/PukeySpeed.exe
