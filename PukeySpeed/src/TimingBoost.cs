@@ -55,6 +55,7 @@ namespace PukeySpeed
         private ulong _dataPage;
         private ulong _stubEntry;
         private List<ModuleRange> _clockModules;
+        private int _hookVersion;
         private double _appliedFactor;
         private bool _adopted;
         private bool _disposed;
@@ -202,11 +203,12 @@ namespace PukeySpeed
                     ulong codePage;
                     ulong dataPage;
                     ulong stubEntry;
+                    int hookVersion;
                     bool adopted = false;
 
                     if (existingChained)
                     {
-                        if (!TryAdopt(memory, import, clockModules, out originalQpc, out codePage, out dataPage, out stubEntry))
+                        if (!TryAdopt(memory, import, clockModules, out originalQpc, out codePage, out dataPage, out stubEntry, out hookVersion))
                         {
                             throw new InvalidOperationException(
                                 "游戏的计时函数已经被其他程序接管，本工具不会覆盖它。请重启游戏后再试。");
@@ -216,6 +218,7 @@ namespace PukeySpeed
                     else
                     {
                         InstallNewHook(memory, import, clockModules, out originalQpc, out codePage, out dataPage, out stubEntry);
+                        hookVersion = (int)HookLayout.Version;
                         iatPatched = true;
                         codeMem = codePage;
                         dataMem = dataPage;
@@ -231,6 +234,7 @@ namespace PukeySpeed
                     _dataPage = dataPage;
                     _stubEntry = stubEntry;
                     _clockModules = clockModules;
+                    _hookVersion = hookVersion;
                     _adopted = adopted;
                     _appliedFactor = 1.0;
 
@@ -271,6 +275,7 @@ namespace PukeySpeed
                     _dataPage = 0;
                     _stubEntry = 0;
                     _clockModules = null;
+                    _hookVersion = 0;
                     _adopted = false;
                     _appliedFactor = 0.0;
                     memory.Dispose();
@@ -348,6 +353,12 @@ namespace PukeySpeed
 
             try
             {
+                // The v3 stub publishes its clock pair with lock cmpxchg16b.
+                if (!NativeMethods.IsProcessorFeaturePresent(NativeMethods.PF_COMPARE64EXCHANGE128))
+                {
+                    throw new InvalidOperationException("本机 CPU 不支持 128 位原子比较交换（CMPXCHG16B），无法安装加速钩子。");
+                }
+
                 IntPtr allocData = NativeMethods.VirtualAllocEx(
                     handle, IntPtr.Zero, new UIntPtr((uint)HookLayout.DataPageSize),
                     NativeMethods.MEM_COMMIT | NativeMethods.MEM_RESERVE, NativeMethods.PAGE_READWRITE);
@@ -447,12 +458,14 @@ namespace PukeySpeed
             out ulong originalQpc,
             out ulong codePage,
             out ulong dataPage,
-            out ulong stubEntry)
+            out ulong stubEntry,
+            out int hookVersion)
         {
             originalQpc = 0;
             codePage = 0;
             dataPage = 0;
             stubEntry = 0;
+            hookVersion = 0;
 
             try
             {
@@ -463,8 +476,9 @@ namespace PukeySpeed
                 }
                 ulong page = candidate - (ulong)HookLayout.StubOffset;
                 byte[] header = memory.Read(page, HookLayout.HeaderSize);
+                uint version = HookLayout.GetU32(header, HookLayout.HeaderOffVersion);
                 if (HookLayout.GetU64(header, 0) != HookLayout.CodeMagic ||
-                    HookLayout.GetU32(header, HookLayout.HeaderOffVersion) != HookLayout.Version ||
+                    (version != HookLayout.Version && version != HookLayout.LegacyVersion) ||
                     HookLayout.GetU32(header, HookLayout.HeaderOffHeaderSize) != (uint)HookLayout.HeaderSize ||
                     HookLayout.GetU64(header, HookLayout.HeaderOffStubEntry) != candidate)
                 {
@@ -478,14 +492,29 @@ namespace PukeySpeed
                     return false;
                 }
 
-                byte[] probe = memory.Read(candidate, 21);
-                if (probe.Length < 21 ||
-                    probe[0] != 0x51 || probe[1] != 0x48 || probe[2] != 0x83 || probe[3] != 0xEC ||
-                    probe[4] != 0x20 || probe[5] != 0x48 || probe[6] != 0xB8 ||
-                    probe[15] != 0xFF || probe[16] != 0xD0 || probe[17] != 0x85 || probe[18] != 0xC0 ||
-                    probe[19] != 0x75 || probe[20] != 0x05)
+                if (version == HookLayout.Version)
                 {
-                    return false;
+                    // The entry point must hold this build's CAS stub. The two
+                    // movabs placeholders are patched per install, so they are
+                    // excluded from the comparison.
+                    byte[] probe = memory.Read(candidate, StubBytes.Code.Length);
+                    if (!StubCodeMatches(probe))
+                    {
+                        return false;
+                    }
+                }
+                else
+                {
+                    // Legacy v2 spin-lock stub prefix (placeholders skipped).
+                    byte[] probe = memory.Read(candidate, 21);
+                    if (probe.Length < 21 ||
+                        probe[0] != 0x51 || probe[1] != 0x48 || probe[2] != 0x83 || probe[3] != 0xEC ||
+                        probe[4] != 0x20 || probe[5] != 0x48 || probe[6] != 0xB8 ||
+                        probe[15] != 0xFF || probe[16] != 0xD0 || probe[17] != 0x85 || probe[18] != 0xC0 ||
+                        probe[19] != 0x75 || probe[20] != 0x05)
+                    {
+                        return false;
+                    }
                 }
 
                 byte[] data = memory.Read(storedData, HookLayout.DataSize);
@@ -495,6 +524,7 @@ namespace PukeySpeed
                 codePage = page;
                 dataPage = storedData;
                 stubEntry = candidate;
+                hookVersion = (int)version;
                 return true;
             }
             catch (Exception)
@@ -503,13 +533,43 @@ namespace PukeySpeed
             }
         }
 
+        /// <summary>
+        /// Compares machine code at the hook entry with this build's stub,
+        /// skipping the two patched movabs placeholders.
+        /// </summary>
+        private static bool StubCodeMatches(byte[] probe)
+        {
+            if (probe == null || probe.Length < StubBytes.Code.Length)
+            {
+                return false;
+            }
+            for (int i = 0; i < StubBytes.Code.Length; i++)
+            {
+                bool inPlaceholder =
+                    (i >= StubBytes.OriginalQpcOffset && i < StubBytes.OriginalQpcOffset + 8) ||
+                    (i >= StubBytes.DataPointerOffset && i < StubBytes.DataPointerOffset + 8);
+                if (inPlaceholder)
+                {
+                    continue;
+                }
+                if (probe[i] != StubBytes.Code[i])
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         private void ApplyFactorLocked(double factor, bool updateHeartbeat)
         {
             ControlState state = ReadControlState();
-            double currentFactor = state.EffectiveFactor;
             long now = ReadQpc();
 
-            if (Math.Abs(currentFactor - factor) < 1e-9)
+            // Compare against the STORED factor, not the watchdog-mirrored
+            // effective factor: after a stale period the stub applies 1.0 even
+            // though the stored factor is still high. Refreshing only the
+            // heartbeat then would suddenly restore the old factor.
+            if (Math.Abs(state.Factor - factor) < 1e-9)
             {
                 if (updateHeartbeat)
                 {
@@ -521,17 +581,34 @@ namespace PukeySpeed
 
             // The stub integrates elapsed real time into a virtual clock.
             // Changing the factor therefore needs no offset correction.
-            uint newIndex = state.ActiveFactorIndex == 0 ? 1U : 0U;
-            int factorOffset = newIndex == 0 ? HookLayout.DataOffFactor0 : HookLayout.DataOffFactor1;
-            _memory.Write(_dataPage + (ulong)factorOffset, BitConverter.GetBytes(factor));
-            _memory.WriteU32(_dataPage + HookLayout.DataOffActiveFactorIndex, newIndex);
+            uint newIndex = 0;
+            if (_hookVersion == (int)HookLayout.LegacyVersion)
+            {
+                // v2 stubs read the factor through a slot pair plus an index
+                // flip; write the inactive slot, then flip the index.
+                newIndex = state.ActiveFactorIndex == 0 ? 1U : 0U;
+                int factorOffset = newIndex == 0 ? HookLayout.DataOffFactor0 : HookLayout.DataOffFactor1;
+                _memory.Write(_dataPage + (ulong)factorOffset, BitConverter.GetBytes(factor));
+                _memory.WriteU32(_dataPage + HookLayout.DataOffActiveFactorIndex, newIndex);
+            }
+            else
+            {
+                // v3: one aligned 8-byte store of the factor. The stub's CAS
+                // pair keeps integrating across the change, so there is no
+                // time jump and no lock for the game to contend on.
+                _memory.Write(_dataPage + HookLayout.DataOffFactor, BitConverter.GetBytes(factor));
+            }
             if (updateHeartbeat)
             {
                 _memory.WriteI64(_dataPage + HookLayout.DataOffHeartbeat, now);
             }
 
             ControlState verify = ReadControlState();
-            if (verify.ActiveFactorIndex != newIndex || Math.Abs(verify.Factor - factor) > 1e-9)
+            if (_hookVersion == (int)HookLayout.LegacyVersion && verify.ActiveFactorIndex != newIndex)
+            {
+                throw new InvalidOperationException("写入倍率后回读校验失败。");
+            }
+            if (Math.Abs(verify.Factor - factor) > 1e-9)
             {
                 throw new InvalidOperationException("写入倍率后回读校验失败。");
             }

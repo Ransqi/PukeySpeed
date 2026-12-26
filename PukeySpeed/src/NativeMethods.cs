@@ -128,6 +128,15 @@ namespace PukeySpeed
         [return: MarshalAs(UnmanagedType.Bool)]
         internal static extern bool QueryPerformanceFrequency(out long lpFrequency);
 
+        // PF_COMPARE64EXCHANGE128. The v3 stub advances its virtual clock with
+        // lock cmpxchg16b, which needs this CPU feature; every x64 CPU that can
+        // run the game has it, but the check keeps the failure mode explicit.
+        internal const uint PF_COMPARE64EXCHANGE128 = 14;
+
+        [DllImport("kernel32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool IsProcessorFeaturePresent(uint processorFeature);
+
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         internal static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);

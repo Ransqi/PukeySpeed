@@ -47,7 +47,7 @@
 
 - 开启时，游戏里所有依赖引擎时间的进度都会一起变快。工具不会自动识别过场，也不会在过场结束时自动关闭；回到需要自己操作的部分时，请按 `F6` 或点 `1x`。
 - 预渲染视频和音频不跟随加速：开场 OP、Logo、部分 MP4 片段、语音和音乐保持原速。带语音的对白可能出现声画不同步；主要是预渲染视频的过场请使用游戏自带的跳过功能。
-- 每使用一段时间后，游戏会***完全卡死***一小段时间，这是正常现象，属加速机制于游戏演出机制相结合导致的不可避免的计算堆积现象，不用担心，本人游戏时长17小时没有因此导致过死机；
+- v1.0.0 曾在加速一段时间后出现数秒的画面完全卡死（加速桩自旋锁在游戏多线程爆发时的优先级反转），v1.1.0 已修复该根因。加速中遇到语音、视频等真实时钟等待后，恢复的那一帧会按倍率积累虚拟时间，表现为短暂跳帧，这是加速引擎时钟的固有行为，倍率越高越明显；
 
 ### 原理与详细文档
 
@@ -112,13 +112,15 @@ Hotkeys also work while the game window is in the foreground.
 
 - While active, everything in the game that depends on engine time speeds up together. The tool does not auto-detect cutscenes and won't turn itself off when one ends — press `F6` or click `1x` when gameplay resumes.
 - Pre-rendered video and audio do not speed up: the intro OP, logos, some MP4 segments, voice and music keep their own clocks. Dialogue with voice may go out of sync; for video-heavy cutscenes, use the game's built-in skip.
-- After every period of use, the game will completely freeze for a short while. This is normal and is an unavoidable computational backlog caused by the combination of the acceleration mechanism and the game's presentation mechanics. Don't worry—I have 17 hours of playtime and have never had the game crash because of this.
+- v1.0.0 could freeze the game for seconds after accelerating for a while (a priority-inversion stall in the timing stub's spin lock); v1.1.0 fixes that root cause. After real-time waits (voice, video decoding), the frame that resumes integrates virtual time at the multiplier and may briefly jump — inherent to accelerating the engine clock, more visible at higher factors.
 
 ### How it works & full documentation
 
 The tool only replaces the `QueryPerformanceCounter` import address (IAT) inside the game process, redirecting clock calls to an injected x64 timing stub that advances a virtual clock by the chosen multiplier, and safely falls back to 1× when stopped or closed. No game files are modified and nothing is written to the registry.
 
-Full Chinese documentation (FAQ, permission errors, leftover stubs after a force-kill, re-attaching, etc.): **[PukeySpeed/README.md](PukeySpeed/README.md)**.
+Since v1.1.0 the timing stub is lock-free: every thread advances a (real, virtual) time pair with a single `lock cmpxchg16b`, so contention can never hold a lock (an earlier spin-lock design degenerated into seconds-long priority-inversion stalls when the game burst into all-core workloads — the cause of "the game stutters after accelerating for a while"). Known boundary effects, such as brief frame jumps when the engine catches up on real-time waits at high factors, are inherent to accelerating the engine clock and are documented in the full notes.
+
+Full Chinese documentation (FAQ, permission errors, leftover stubs after a force-kill, re-attaching, implementation details, etc.): **[PukeySpeed/README.md](PukeySpeed/README.md)**.
 
 ### Build & test
 

@@ -4,11 +4,13 @@ namespace PukeySpeed
 {
     internal sealed class ControlState
     {
+        /// <summary>v2 only: which factor slot the stub reads. Always 0 for v3.</summary>
         public uint ActiveFactorIndex;
         public long Heartbeat;
         public long StaleThreshold;
+        /// <summary>v2 only: the spin lock word. Always 0 for v3.</summary>
         public uint Lock;
-        /// <summary>Factor stored in the active slot. Not necessarily what the stub is applying.</summary>
+        /// <summary>Factor stored in the control block. Not necessarily what the stub is applying.</summary>
         public double Factor;
         /// <summary>
         /// Factor the stub is actually applying right now: the stored factor
@@ -23,7 +25,14 @@ namespace PukeySpeed
     {
         public const ulong CodeMagic = 0x3143505150534B50UL;   // "PKSPQPC1"
         public const ulong DataMagic = 0x314C544350534B50UL;   // "PKSPCTL1"
-        public const uint Version = 2;
+
+        // Version 3: the lock-free stub. The published (real, virtual) pair is
+        // advanced with lock cmpxchg16b instead of the v2 spin lock, which the
+        // real game turned into seconds-long priority-inversion stalls.
+        public const uint Version = 3;
+        // Version 2 stubs (installed by older builds) are still adopted and
+        // driven with the legacy slot/index protocol.
+        public const uint LegacyVersion = 2;
 
         public const int HeaderSize = 0x80;
         public const int StubOffset = StubBytes.StubOffset;
@@ -38,11 +47,20 @@ namespace PukeySpeed
         public const int HeaderOffStubEntry = 32;
         public const int HeaderOffDataSize = 40;
 
+        // Offsets shared by v2 and v3.
         public const int DataOffMagic = 0;
         public const int DataOffVersion = 8;
-        public const int DataOffActiveFactorIndex = 12;
         public const int DataOffHeartbeat = 16;
         public const int DataOffStaleThreshold = 24;
+
+        // v3 layout. The CAS pair at +48 is the cmpxchg16b operand and must be
+        // 16-byte aligned; the data page itself is page aligned.
+        public const int DataOffFactor = 32;
+        public const int DataOffPairReal = 48;
+        public const int DataOffPairVirtual = 56;
+
+        // v2 legacy layout (kept for adopting stubs left by older builds).
+        public const int DataOffActiveFactorIndex = 12;
         public const int DataOffFactor0 = 32;
         public const int DataOffFactor1 = 40;
         public const int DataOffLock = 48;
@@ -83,11 +101,11 @@ namespace PukeySpeed
             PutU32(page, DataOffActiveFactorIndex, 0);
             PutU64(page, DataOffHeartbeat, unchecked((ulong)heartbeat));
             PutU64(page, DataOffStaleThreshold, unchecked((ulong)staleThreshold));
-            PutDouble(page, DataOffFactor0, 1.0);
-            PutDouble(page, DataOffFactor1, 1.0);
-            PutU32(page, DataOffLock, 0);
-            PutU64(page, DataOffLastReal, unchecked((ulong)heartbeat));
-            PutDouble(page, DataOffLastVirtual, (double)heartbeat);
+            PutDouble(page, DataOffFactor, 1.0);
+            // The CAS pair starts at (heartbeat, heartbeat): virtual time joins
+            // the real clock at 1x; the first call integrates from there.
+            PutU64(page, DataOffPairReal, unchecked((ulong)heartbeat));
+            PutDouble(page, DataOffPairVirtual, (double)heartbeat);
             return page;
         }
 
@@ -131,7 +149,8 @@ namespace PukeySpeed
         /// <summary>
         /// Parses the control block. Pass the current QPC value in <paramref name="now"/>
         /// (or 0 to skip) so <see cref="ControlState.EffectiveFactor"/> can mirror the
-        /// stub's watchdog decision.
+        /// stub's watchdog decision. Accepts both the current (v3) and the legacy (v2)
+        /// layout.
         /// </summary>
         public static ControlState ParseControl(byte[] data, long now)
         {
@@ -139,31 +158,35 @@ namespace PukeySpeed
             {
                 throw new InvalidOperationException("控制数据块长度不足。");
             }
-            if (GetU64(data, DataOffMagic) != DataMagic || GetU32(data, DataOffVersion) != Version)
+            uint version = GetU32(data, DataOffVersion);
+            if (GetU64(data, DataOffMagic) != DataMagic || (version != Version && version != LegacyVersion))
             {
                 throw new InvalidOperationException("控制数据块标识不匹配。");
             }
 
-            uint active = GetU32(data, DataOffActiveFactorIndex);
-            if (active > 1)
-            {
-                throw new InvalidOperationException("控制数据块的倍率槽索引无效。");
-            }
-
             ControlState state = new ControlState();
-            state.ActiveFactorIndex = active;
             state.Heartbeat = unchecked((long)GetU64(data, DataOffHeartbeat));
             state.StaleThreshold = unchecked((long)GetU64(data, DataOffStaleThreshold));
-            state.Lock = GetU32(data, DataOffLock);
-            state.LastReal = unchecked((long)GetU64(data, DataOffLastReal));
-            state.LastVirtual = GetDouble(data, DataOffLastVirtual);
-            if (active == 0)
+            if (version == LegacyVersion)
             {
-                state.Factor = GetDouble(data, DataOffFactor0);
+                uint active = GetU32(data, DataOffActiveFactorIndex);
+                if (active > 1)
+                {
+                    throw new InvalidOperationException("控制数据块的倍率槽索引无效。");
+                }
+                state.ActiveFactorIndex = active;
+                state.Lock = GetU32(data, DataOffLock);
+                state.Factor = active == 0
+                    ? GetDouble(data, DataOffFactor0)
+                    : GetDouble(data, DataOffFactor1);
+                state.LastReal = unchecked((long)GetU64(data, DataOffLastReal));
+                state.LastVirtual = GetDouble(data, DataOffLastVirtual);
             }
             else
             {
-                state.Factor = GetDouble(data, DataOffFactor1);
+                state.Factor = GetDouble(data, DataOffFactor);
+                state.LastReal = unchecked((long)GetU64(data, DataOffPairReal));
+                state.LastVirtual = GetDouble(data, DataOffPairVirtual);
             }
             // Mirror the stub: if now - heartbeat > staleThreshold, it uses 1.0.
             if (now != 0)

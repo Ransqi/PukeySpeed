@@ -2,12 +2,17 @@
 PukeySpeed/dist/
 PukeySpeed/tests/bin/
 PukeySpeed/probe/
+PukeySpeed/tools/stub.bin
 
 # 日志 / Logs
 *.log
+*.csv
 
 # 调试输出 / Debug dumps
 PukeySpeed/tools/proc-dump.txt
+
+# 诊断探针构建产物 / Diagnostic probe binaries
+PukeySpeed/diag/*.exe
 
 # Python
 __pycache__/

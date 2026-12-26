@@ -19,74 +19,89 @@ from keystone import Ks, KS_ARCH_X86, KS_MODE_64  # noqa: E402
 ORIGINAL_PLACEHOLDER = 0x1122334455667788
 DATA_PLACEHOLDER = 0x8877665544332211
 
-# Control block (data page):
+# Control block (data page), version 3:
 #   +0  magic "PKSPCTL1" (8)
 #   +8  version (u32)
-#   +12 active factor index (u32)
+#   +12 reserved (u32, was the v2 active factor index)
 #   +16 heartbeat QPC (i64)
 #   +24 stale threshold in QPC ticks (i64)
-#   +32 factor slot 0 (double)
-#   +40 factor slot 1 (double)
-#   +48 spin lock (u32)
-#   +56 last real QPC (i64)
-#   +64 last virtual time (double)
+#   +32 factor (double)
+#   +40 reserved
+#   +48 publish pair, real QPC (i64)   -- 16-byte aligned for cmpxchg16b
+#   +56 publish pair, virtual time (double)
+#   +64 reserved
 #
-# Every QPC call adds (real delta * factor) to the running virtual time while
-# holding the spin lock. This keeps returned values monotonic across threads
-# and lets the factor change without any time jump.
+# Every QPC call advances the published (real, virtual) pair with a
+# lock cmpxchg16b: load the pair, compute virtual = anchor + (now - real) *
+# factor, CAS it forward. There is NO lock: a failed CAS always means another
+# thread published a newer pair (progress is guaranteed), so unlike the v2
+# spin lock, contention can never stall the process. x64 TSO ordering makes a
+# torn pair read degrade to "old real + new virtual" only, which the CAS
+# compare rejects; it can never produce a backwards clock. Monotonicity and
+# jump-free factor changes work exactly as in v2.
+#
+# Register plan:
+#   rcx  lpCounter (saved on stack; clobbered only as the CAS scratch)
+#   r9   real counter from the real QPC call
+#   r11  data page
+#   rbx  new real (CAS operand; callee-saved, pushed at entry)
+#   rax/rdx  CAS expected pair; after success rdx = published virtual bits
+#   xmm0/xmm1/xmm2 arithmetic
 ASM = r"""
+    push rbx
     push rcx
-    sub rsp, 0x20
+    sub rsp, 0x28
     mov rax, 0x1122334455667788
     call rax
     test eax, eax
     jnz after_call
     jmp epilogue
 after_call:
-    mov rcx, qword ptr [rsp+0x20]
+    mov rcx, qword ptr [rsp+0x28]
     mov r9, qword ptr [rcx]
-    mov rdx, 0x8877665544332211
-    mov r11d, 1
-try_lock:
-    xor eax, eax
-    lock cmpxchg dword ptr [rdx+48], r11d
-    je got_lock
-    pause
-    jmp try_lock
-got_lock:
-    mov r10d, dword ptr [rdx+12]
-    lea r10, [rdx+r10*8+32]
-    movsd xmm1, qword ptr [r10]
-    mov r8, r9
-    sub r8, qword ptr [rdx+16]
-    cmp r8, qword ptr [rdx+24]
+    mov r11, 0x8877665544332211
+    mov rbx, r9
+retry:
+    mov rax, qword ptr [r11+48]
+    mov rdx, qword ptr [r11+56]
+    mov r10, r9
+    sub r10, qword ptr [r11+16]
+    cmp r10, qword ptr [r11+24]
     jle heartbeat_fresh
-    mov rax, 0x3ff0000000000000
-    movq xmm1, rax
+    mov r10, 0x3ff0000000000000
+    movq xmm1, r10
+    jmp have_factor
 heartbeat_fresh:
-    mov r8, r9
-    sub r8, qword ptr [rdx+56]
+    movsd xmm1, qword ptr [r11+32]
+have_factor:
+    cmp r9, rax
     jle no_advance
-    cvtsi2sd xmm0, r8
+    mov r10, r9
+    sub r10, rax
+    cvtsi2sd xmm0, r10
     mulsd xmm0, xmm1
-    addsd xmm0, qword ptr [rdx+64]
-    mov qword ptr [rdx+56], r9
-    movsd qword ptr [rdx+64], xmm0
-    jmp have_value
+    movq xmm2, rdx
+    addsd xmm0, xmm2
+    movq rcx, xmm0
+    lock cmpxchg16b [r11+48]
+    jnz retry
 no_advance:
-    movsd xmm0, qword ptr [rdx+64]
-have_value:
+    movq xmm0, rdx
     cvttsd2si rax, xmm0
+    mov rcx, qword ptr [rsp+0x28]
     mov qword ptr [rcx], rax
-    mov dword ptr [rdx+48], 0
     mov eax, 1
 epilogue:
     add rsp, 0x28
+    pop rcx
+    pop rbx
     ret
 """
 
 
 def main():
+    import re
+    debug = "--debug-return-slot" in sys.argv
     ks = Ks(KS_ARCH_X86, KS_MODE_64)
     # Keystone 0.9.2 mis-parses some standalone ';' comments in larger
     # snippets, so feed it only instructions and labels.
@@ -95,6 +110,30 @@ def main():
         for line in ASM.splitlines()
         if line.strip() and not line.strip().startswith(";")
     )
+    if debug:
+        # Debug build only: mirror what each stub call saw and returned into
+        # the reserved area (+64 return, +72 loaded pair real, +80 loaded pair
+        # virtual bits, +88 raw r9). Racing plain stores; good enough to catch
+        # the state around a rare anomaly. Lines are stripped before assembly,
+        # so the match has no indentation.
+        needle = "mov rdx, qword ptr [r11+56]"
+        occurrences = source.count(needle)
+        if occurrences != 1:
+            raise SystemExit("debug trace: %d occurrences of %r" % (occurrences, needle))
+        source = source.replace(
+            needle,
+            needle + "\n" +
+            "    mov qword ptr [r11+72], rax\n"
+            "    mov qword ptr [r11+80], rdx\n"
+            "    mov qword ptr [r11+88], r9")
+        needle2 = "mov qword ptr [rcx], rax"
+        occurrences = source.count(needle2)
+        if occurrences != 1:
+            raise SystemExit("debug mirror: %d occurrences of %r" % (occurrences, needle2))
+        source = source.replace(
+            needle2,
+            "mov qword ptr [r11+64], rax\n    " + needle2)
+
     encoding, _ = ks.asm(source, as_bytes=True)
     code = bytes(encoding)
     print("code_len =", len(code))
