@@ -29,6 +29,12 @@ $appFiles = @($common) + @(
     (Join-Path $src 'AssemblyInfo.cs')
 )
 $appOut = Join-Path $dist 'PukeySpeed.exe'
+# csc truncates an existing output in place, preserving the old file's
+# security descriptor. A descriptor carrying an NTFS mandatory integrity
+# label (e.g. Medium, from a file once created by a medium-IL process)
+# pins every rebuilt exe to that level and blocks opening a
+# higher-integrity game. Always start from a fresh file.
+Remove-Item $appOut -Force -ErrorAction SilentlyContinue
 $manifest = Join-Path $src 'app.manifest'
 $icon = Join-Path $src 'PukeySpeed.ico'
 $cscArgs = @(
